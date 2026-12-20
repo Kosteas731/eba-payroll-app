@@ -1,10 +1,7 @@
-
 import datetime
 import pandas as pd
 import streamlit as st
 from admin_tabs import render_admin_tabs
-from reports_tab import render_reports_tab
-
 from payroll_engine import (
     FLOOR_OPTIONS,
     LEAVE_PROJECTS,
@@ -12,17 +9,9 @@ from payroll_engine import (
     get_tuesday_week_ending,
     init_db,
 )
+from reports_tab import render_reports_tab
 
 st.set_page_config(page_title="Payroll & Site Manager", layout="wide")
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-if not st.session_state.authenticated:
-    pwd = st.text_input("Enter App Password", type="password")
-    if st.button("Login") and pwd == "Docklands2026":
-        st.session_state.authenticated = True
-        st.rerun()
-    st.stop()
-
 st.title("Payroll & Site Manager")
 conn = init_db()
 
@@ -45,12 +34,21 @@ for _, r in proj_df.iterrows():
         "segments": segs + p_vars
     }
 
-
 tab_ts, tab_piv, tab_emp, tab_proj, tab_rates = st.tabs([
     "Daily Timesheet", "Pivot Reports", "Employees", "Projects", "Allowance Rates"
 ])
 
 with tab_ts:
+    if st.session_state.pop("clear_ts", False):
+        for i in range(1, 10):
+            st.session_state[f"hrs_{i}"] = 0.0
+            st.session_state[f"floor_{i}"] = "None"
+        for b in range(1, 4):
+            st.session_state[f"proj_block_{b}"] = "None"
+
+    if "ts_saved_msg" in st.session_state:
+        st.success(st.session_state.pop("ts_saved_msg"))
+
     if emp_df.empty or proj_df.empty:
         st.warning("Add at least one Employee and one Project first!")
     else:
@@ -127,15 +125,13 @@ with tab_ts:
                     placeholders = ", ".join(["?"] * len(row_dict))
                     conn.execute(f"INSERT INTO data_sheet ({cols}) VALUES ({placeholders})", list(row_dict.values()))
                 conn.commit()
-                st.success(f"Saved {len(preview_rows)} line(s)!")
+                st.cache_data.clear()
+                st.session_state["clear_ts"] = True
+                st.session_state["ts_saved_msg"] = f"Saved {len(preview_rows)} line(s) for {selected_emp} and cleared lines!"
                 st.rerun()
         with b2:
             if st.button("Clear Lines (Keep Name & Date)"):
-                for i in range(1, 10):
-                    st.session_state[f"hrs_{i}"] = 0.0
-                    st.session_state[f"floor_{i}"] = "None"
-                for b in range(1, 4):
-                    st.session_state[f"proj_block_{b}"] = "None"
+                st.session_state["clear_ts"] = True
                 st.rerun()
         with b3:
             if st.button("Delete Day Entries"):
@@ -146,13 +142,12 @@ with tab_ts:
                 st.rerun()
 
         st.divider()
-        st.subheader("Saved Data_Sheet Records (payroll.db)")
-        ds_df = pd.read_sql_query("SELECT * FROM data_sheet ORDER BY id DESC", conn)
+        st.subheader("Recent Data_Sheet Records (Last 20)")
+        ds_df = pd.read_sql_query("SELECT * FROM data_sheet ORDER BY id DESC LIMIT 20", conn)
         st.dataframe(ds_df, use_container_width=True)
-        if not ds_df.empty:
-            st.download_button("Download Data_Sheet as CSV", data=ds_df.to_csv(index=False).encode("utf-8"), file_name="data_sheet_export.csv", mime="text/csv")
 
-render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row)
 with tab_piv:
     render_reports_tab(conn)
 
+
+render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row)

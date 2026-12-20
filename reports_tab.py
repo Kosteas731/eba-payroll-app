@@ -1,6 +1,9 @@
+import datetime
+import sqlite3
 import pandas as pd
-import plotly.express as px
+
 import streamlit as st
+from payroll_engine import get_tuesday_week_ending
 
 XERO_COLS = [
     "hours", "ord_rdo_hrs", "overtime_1_5x", "double_time_2x",
@@ -10,22 +13,95 @@ XERO_COLS = [
     "travel_allowance", "meal_allowance", "height_allowance"
 ]
 
-def build_xero_pivot_with_subtotals(fdf: pd.DataFrame) -> pd.DataFrame:
+SHORT_LABELS = {
+    "employee_name": "Employee Name", "genre": "Type", "emp_status": "Status", "date_worked": "Date",
+    "hours": "Hours.", "ord_rdo_hrs": "ORD Hrs.", "overtime_1_5x": "Over 1.5.", "double_time_2x": "Dblex2",
+    "site_allowance": "Site Allow.", "rdo_accrual": "RDO Acc.", "rdo_pay_hrs": "RDO.",
+    "sick_pay_hrs": "Sick.", "public_holiday_hrs": "Pub Hol", "holiday_pay_hrs": "Hol Pay",
+    "cert_allowance": "Cert all", "dirt_allowance": "Dirty wrk", "first_aid_allowance": "1st Aid Off",
+    "higher_qual_allowance": "High qual", "travel_allowance": "Trav All",
+    "meal_allowance": "Meal All", "height_allowance": "Hght All"
+}
+
+@st.cache_data(ttl=15)
+def load_all_datasheet():
+    with sqlite3.connect("payroll.db") as c:
+        return pd.read_sql_query("SELECT * FROM data_sheet", c)
+
+def build_xero_pivot_with_subtotals(fdf: pd.DataFrame, hide_zero_cols: bool = True) -> pd.DataFrame:
     grouped = (
         fdf.groupby(["employee_name", "genre", "emp_status", "date_worked"], as_index=False)[XERO_COLS]
         .sum()
         .round(2)
     )
+    grouped["date_worked"] = pd.to_datetime(grouped["date_worked"], errors="coerce").dt.strftime("%d/%m/%y").fillna(grouped["date_worked"])
+    active_num_cols = [c for c in XERO_COLS if not hide_zero_cols or grouped[c].abs().sum() > 0]
+
     rows = []
-    for emp, grp in grouped.groupby("employee_name", sort=True):
-        for _, r in grp.iterrows():
-            rows.append(r.to_dict())
-        sub = {col: round(grp[col].sum(), 2) for col in XERO_COLS}
+    for emp, emp_grp in grouped.groupby("employee_name", sort=True):
+        emp_first = True
+        for g_type, type_grp in emp_grp.groupby("genre", sort=True):
+            for i, (_, r) in enumerate(type_grp.iterrows()):
+                row_dict = {
+                    "employee_name": emp if emp_first else "",
+                    "genre": g_type if i == 0 else "",
+                    "emp_status": r["emp_status"] if i == 0 else "",
+                    "date_worked": r["date_worked"],
+                }
+                emp_first = False
+                for col in active_num_cols:
+                    row_dict[col] = r[col]
+                rows.append(row_dict)
+            t_sub = {col: round(type_grp[col].sum(), 2) for col in active_num_cols}
+            rows.append({"employee_name": "", "genre": f"{g_type} Total", "emp_status": "", "date_worked": "", **t_sub})
+
+        sub = {col: round(emp_grp[col].sum(), 2) for col in active_num_cols}
         rows.append({"employee_name": f"{emp} Total", "genre": "", "emp_status": "", "date_worked": "", **sub})
 
-    grand = {col: round(grouped[col].sum(), 2) for col in XERO_COLS}
+    grand = {col: round(grouped[col].sum(), 2) for col in active_num_cols}
     rows.append({"employee_name": "Grand Total", "genre": "", "emp_status": "", "date_worked": "", **grand})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows).rename(columns=SHORT_LABELS)
+
+def render_compact_xero_html(piv_df: pd.DataFrame) -> str:
+    html = """
+    <style>
+      .xero-wrap { overflow-x: auto; max-height: 620px; border: 1px solid #548235; font-family: Calibri, Arial, sans-serif; font-size: 12px; }
+      .xero-tbl { border-collapse: collapse; width: 100%; white-space: nowrap; }
+      .xero-tbl th { background-color: #70AD47; color: white; font-weight: bold; padding: 4px 6px; border: 1px solid #548235; text-align: right; position: sticky; top: 0; }
+      .xero-tbl th:nth-child(-n+4) { text-align: left; }
+      .xero-tbl td { padding: 3px 6px; border: 1px solid #D9E1F2; text-align: right; color: #000; }
+      .xero-tbl td:nth-child(-n+4) { text-align: left; }
+      .xero-tbl tr.type-sub td { background-color: #E2EFDA; font-weight: bold; border-top: 1px solid #A9D08E; }
+      .xero-tbl tr.emp-sub td { background-color: #C6E0B4; font-weight: bold; border-top: 1px solid #548235; }
+      .xero-tbl tr.grand-tot td { background-color: #A9D08E; font-weight: bold; border-top: 2px solid #375623; border-bottom: 2px solid #375623; }
+    </style>
+    <div class="xero-wrap"><table class="xero-tbl"><thead><tr>
+    """
+    for col in piv_df.columns:
+        html += f"<th>{col}</th>"
+    html += "</tr></thead><tbody>"
+
+    for _, row in piv_df.iterrows():
+        emp_lbl = str(row["Employee Name"])
+        type_lbl = str(row["Type"])
+        if emp_lbl == "Grand Total":
+            row_cls = "grand-tot"
+        elif emp_lbl.endswith(" Total"):
+            row_cls = "emp-sub"
+        elif type_lbl.endswith(" Total"):
+            row_cls = "type-sub"
+        else:
+            row_cls = ""
+        html += f'<tr class="{row_cls}">'
+        for idx, val in enumerate(row):
+            disp = f"{val:g}" if (idx >= 4 and isinstance(val, (int, float))) else ("" if pd.isna(val) else str(val))
+            html += f"<td>{disp}</td>"
+        html += "</tr>"
+    html += "</tbody></table></div>"
+    return html
+
+
+
 
 def render_reports_tab(conn):
     view = st.radio(
@@ -48,12 +124,14 @@ def render_reports_tab(conn):
                       )
                 """)
                 conn.commit()
+                st.cache_data.clear()
                 after = conn.execute("SELECT COUNT(*) FROM data_sheet").fetchone()[0]
                 st.success(f"Cleaned! Removed {before - after:,} duplicate 8-hr rows ({after:,} clean rows left).")
         with col_clean2:
             if st.button("🗑️ Clear All Data_Sheet Rows"):
                 conn.execute("DELETE FROM data_sheet")
                 conn.commit()
+                st.cache_data.clear()
                 st.warning("Cleared all rows from data_sheet.")
 
         st.divider()
@@ -91,26 +169,57 @@ def render_reports_tab(conn):
                 for dc in ["date_worked", "week_ending"]:
                     clean_df[dc] = pd.to_datetime(clean_df[dc], dayfirst=True, errors="coerce").dt.strftime("%Y-%m-%d")
                 clean_df.to_sql("data_sheet", conn, if_exists="append", index=False)
+                st.cache_data.clear()
                 st.success(f"Imported {len(clean_df):,} rows into payroll.db!")
         return
 
-    df = pd.read_sql_query("SELECT * FROM data_sheet", conn)
+    df = load_all_datasheet()
     if df.empty:
         st.info("No records in Data_Sheet yet. Submit a timesheet or import your Excel workbook!")
         return
 
     if view == "📋 Xero Weekly Payroll Pivot":
-        weeks = sorted(df["week_ending"].dropna().unique().tolist(), reverse=True)
-        sel_week = st.selectbox("Wkend (Tuesday Week Ending)", ["All Weeks"] + weeks)
-        fdf = df if sel_week == "All Weeks" else df[df["week_ending"] == sel_week]
-        xero_piv = build_xero_pivot_with_subtotals(fdf)
-        st.dataframe(xero_piv, use_container_width=True, hide_index=True, height=550)
-        st.download_button(
-            "⬇️ Download Xero Pivot CSV",
-            data=xero_piv.to_csv(index=False).encode("utf-8"),
-            file_name=f"xero_payroll_{sel_week}.csv",
-            mime="text/csv"
-        )
+        current_tue = get_tuesday_week_ending(datetime.date.today())
+        recent_11_weeks = [(current_tue - datetime.timedelta(days=7 * i)).strftime("%Y-%m-%d") for i in range(11)]
+
+        c_wk, c_z = st.columns([2, 2])
+        with c_wk:
+            sel_week = st.selectbox("Wkend (Tuesday Week Ending)", recent_11_weeks, index=0)
+        with c_z:
+            st.write("")
+            st.write("")
+            hide_zeros = st.checkbox("Compact view (hide all-zero columns)", value=True)
+
+        fdf = df[df["week_ending"] == sel_week]
+        if fdf.empty:
+            st.info(f"No timesheet entries recorded yet for week ending {sel_week}.")
+        else:
+            xero_piv = build_xero_pivot_with_subtotals(fdf, hide_zero_cols=hide_zeros)
+            st.markdown(render_compact_xero_html(xero_piv), unsafe_allow_html=True)
+            st.write("")
+            st.download_button(
+                "⬇️ Download Xero Pivot CSV",
+                data=xero_piv.to_csv(index=False).encode("utf-8"),
+                file_name=f"xero_payroll_{sel_week}.csv",
+                mime="text/csv"
+            )
+            st.divider()
+            st.markdown("**Quick Fix: Delete a Specific Day for an Employee**")
+            d_col1, d_col2, d_col3 = st.columns([3, 2, 2])
+            del_emp = d_col1.selectbox("Employee", sorted(fdf["employee_name"].unique().tolist()), key="xero_del_emp")
+            emp_dates = sorted(fdf[fdf["employee_name"] == del_emp]["date_worked"].unique().tolist())
+            del_date = d_col2.selectbox("Date Worked", emp_dates, key="xero_del_date")
+            with d_col3:
+                st.write("")
+                st.write("")
+                if st.button("Delete Day Entry", type="primary", key="xero_del_btn"):
+                    cur = conn.execute(
+                        "DELETE FROM data_sheet WHERE employee_name=? AND date_worked=?",
+                        (del_emp, del_date)
+                    )
+                    conn.commit()
+                    st.cache_data.clear()
+                    st.rerun()
     else:
         st.subheader("Director Interactive Pivot & Chart Builder")
         c1, c2, c3, c4 = st.columns(4)
@@ -126,6 +235,7 @@ def render_reports_tab(conn):
             cdf = cdf[cdf["department"].isin(seg_filter)]
 
         piv = cdf.groupby(group_by, as_index=False)[XERO_COLS].sum().round(2).sort_values(metric, ascending=False)
-        fig = px.bar(piv, x=group_by, y=metric, text_auto=True, title=f"{metric} by {group_by}")
-        st.plotly_chart(fig, use_container_width=True)
+        st.bar_chart(piv.set_index(group_by)[metric])
+
         st.dataframe(piv, use_container_width=True, hide_index=True)
+
