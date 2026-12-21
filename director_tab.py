@@ -1,3 +1,4 @@
+
 import datetime
 import altair as alt
 import pandas as pd
@@ -9,7 +10,7 @@ def render_director_tab(conn, proj_df):
         st.warning("Create a Project in the Projects tab first.")
         return
 
-    c_proj, c_date, c_rate, c_s, c_f, c_sc = st.columns([2.2, 1.6, 1.3, 1.0, 1.1, 1.1])
+    c_proj, c_date, c_rate, c_s, c_f, c_sc, c_bul = st.columns([2.1, 1.5, 1.3, 0.9, 1.0, 1.0, 1.2])
     sel_proj = c_proj.selectbox("Project", proj_df["project_name"].tolist(), key="dir_proj")
     claim_date = c_date.date_input("Claim Cutoff Date", value=datetime.date.today(), key="dir_claim_dt")
     hr_cost = c_rate.number_input("Labour Rate ($/hr)", min_value=10.0, value=100.0, step=5.0, key="dir_hr_cost")
@@ -25,6 +26,10 @@ def render_director_tab(conn, proj_df):
         st.write("")
         st.write("")
         show_curve = st.checkbox("S-Curve", value=False, key="dir_show_sc")
+    with c_bul:
+        st.write("")
+        st.write("")
+        show_bullet = st.checkbox("Bullet Chart", value=True, key="dir_show_bul")
 
     claim_str = claim_date.strftime("%Y-%m-%d")
     q_raw = pd.read_sql_query("""
@@ -57,6 +62,7 @@ def render_director_tab(conn, proj_df):
             return val * 100.0 if 0 < val <= 1.0 else val
 
         df_m["Stage_Pct"] = df_m["Pct_Claimed"].apply(norm_pct)
+        df_m["Earned_Hrs"] = (df_m["Quoted_Hrs"] * (df_m["Stage_Pct"] / 100.0)).round(1)
         df_m["Projected_Finish"] = df_m.apply(
             lambda r: round(r["Actual_Hrs"] / (r["Stage_Pct"] / 100.0), 1) if r["Stage_Pct"] > 0 else r["Actual_Hrs"],
             axis=1
@@ -76,6 +82,8 @@ def render_director_tab(conn, proj_df):
             axis=1
         )
         df_m["Peak_Hrs"] = df_m[["Actual_Hrs", "Projected_Finish", "Quoted_Hrs"]].max(axis=1)
+        df_m["Bullet_Max"] = df_m[["Actual_Hrs", "Quoted_Hrs", "Earned_Hrs"]].max(axis=1)
+
         df_m["Stage_Label"] = df_m["Stage_Pct"].apply(lambda p: f"{p:.0f}%" if p > 0 else "0%")
         return df_m
 
@@ -155,6 +163,38 @@ def render_director_tab(conn, proj_df):
                 tooltip=["Segment", "Stage_Label", "Category", "Hours"]
             )
             st.altair_chart(bars_b.properties(height=320), use_container_width=True)
+            st.caption("⬜ **Grey Bar:** Quoted Budget Hrs &nbsp;&nbsp;|&nbsp;&nbsp; 🟦 **Dark Blue Bar:** Actual Hours Spent &nbsp;&nbsp;|&nbsp;&nbsp; 🟥 **Red Line:** Earned Target Hrs (Quoted × % Complete) &nbsp;&nbsp;|&nbsp;&nbsp; **%** = Stage Complete")
+
+        if show_bullet:
+            st.markdown(f"**{icon} Horizontal Bullet Radar: Quoted Budget (Grey) vs. Actual Spent (Dark Blue) vs. Earned Target (Red Marker)**")
+            bullet_base = alt.Chart(df_b).encode(
+                y=alt.Y("Segment:N", title=None, sort=df_b["Segment"].tolist()),
+                tooltip=[
+                    alt.Tooltip("Segment:N", title="Segment"),
+                    alt.Tooltip("Stage_Label:N", title="% Complete"),
+                    alt.Tooltip("Quoted_Hrs:Q", title="Quoted Budget (Grey)"),
+                    alt.Tooltip("Actual_Hrs:Q", title="Actual Spent (Blue)"),
+                    alt.Tooltip("Earned_Hrs:Q", title="Earned Target (Red Line)")
+                ]
+            )
+            quoted_bar = bullet_base.mark_bar(size=26, color="#D9D9D9").encode(
+                x=alt.X("Quoted_Hrs:Q", title="Hours")
+            )
+            actual_bar = bullet_base.mark_bar(size=12, color="#0B3D91").encode(
+                x=alt.X("Actual_Hrs:Q")
+            )
+            earned_tick = bullet_base.mark_tick(size=30, thickness=3.5, color="#FF2B2B").encode(
+                x=alt.X("Earned_Hrs:Q")
+            )
+            pct_text = bullet_base.mark_text(align="left", dx=8, fontSize=11, fontWeight="bold", color="#333333").encode(
+                x=alt.X("Bullet_Max:Q"),
+                text="Stage_Label:N"
+            )
+            chart_height = max(220, len(df_b) * 38)
+            st.altair_chart(
+                (quoted_bar + actual_bar + earned_tick + pct_text).properties(height=chart_height),
+                use_container_width=True
+            )
 
     if show_curve and not a_raw.empty:
         st.markdown(f"**📈 Cumulative Trade Hours Burn Curve (Up to {claim_date.strftime('%d/%m/%y')}) vs. Total Quoted Ceiling**")
