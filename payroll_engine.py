@@ -67,11 +67,28 @@ def init_db():
             UNIQUE(project_name, var_code)
         )
     """)
-    conn.commit()
-    return conn
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS claim_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_name TEXT,
+            item_code TEXT,
+            description TEXT,
+            mapped_seg TEXT,
+            quoted_hrs REAL DEFAULT 0.0,
+            item_value REAL DEFAULT 0.0,
+            prev_pct REAL DEFAULT 0.0,
+            curr_pct REAL DEFAULT 0.0
+        )
+    """)
+    try:
+        conn.execute("ALTER TABLE claim_items ADD COLUMN work_type TEXT DEFAULT 'Site'")
+    except sqlite3.OperationalError:
+        pass
 
     conn.commit()
     return conn
+
+    
 
 def get_tuesday_week_ending(work_date: datetime.date) -> datetime.date:
     vba_weekday = ((work_date.weekday() + 1) % 7) + 1

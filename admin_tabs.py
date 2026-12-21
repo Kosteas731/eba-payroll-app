@@ -2,6 +2,11 @@ import sqlite3
 import pandas as pd
 import streamlit as st
 from payroll_engine import MEAL_TRIGGER_OPTS
+def safe_float(val, default):
+    try:
+        return float(val) if val is not None and str(val).strip() != "" else default
+    except (ValueError, TypeError):
+        return default
 
 def render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row):
     with tab_emp:

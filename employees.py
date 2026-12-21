@@ -10,6 +10,8 @@ from payroll_engine import (
     init_db,
 )
 from reports_tab import render_reports_tab
+from claims_tab import render_claims_tab
+from director_tab import render_director_tab
 
 st.set_page_config(page_title="Payroll & Site Manager", layout="wide")
 st.title("Payroll & Site Manager")
@@ -23,20 +25,30 @@ class_ratios = dict(zip(cls_df["classification"], cls_df["ratio"]))
 
 vars_df = pd.read_sql_query("SELECT project_name, var_code FROM project_variations ORDER BY id", conn)
 projects_lookup = {}
+def safe_float(val, default):
+    try:
+        return float(val) if val is not None and str(val).strip() != "" else default
+    except (ValueError, TypeError):
+        return default
+
+projects_lookup = {}
 for _, r in proj_df.iterrows():
-    segs = [r[f"seg{i}"] for i in range(1, 9) if r[f"seg{i}"]]
+    segs = [r[f"seg{i}"] for i in range(1, 9) if f"seg{i}" in r and r[f"seg{i}"]]
     p_vars = vars_df[vars_df["project_name"] == r["project_name"]]["var_code"].tolist()
     projects_lookup[r["project_name"]] = {
-        "site_rate": float(r["site_rate"]),
-        "travel_rate": float(r.get("travel_rate") or 35.0),
-        "meal_rate": float(r.get("meal_rate") or 25.0),
-        "meal_trigger_hrs": float(r["meal_trigger_hrs"]) if r.get("meal_trigger_hrs") is not None else 9.5,
+        "site_rate": safe_float(r.get("site_rate"), 0.0),
+        "travel_rate": safe_float(r.get("travel_rate"), 35.0),
+        "meal_rate": safe_float(r.get("meal_rate"), 25.0),
+        "meal_trigger_hrs": safe_float(r.get("meal_trigger_hrs"), 9.5),
         "segments": segs + p_vars
     }
 
-tab_ts, tab_piv, tab_emp, tab_proj, tab_rates = st.tabs([
-    "Daily Timesheet", "Pivot Reports", "Employees", "Projects", "Allowance Rates"
+tab_ts, tab_piv, tab_dir, tab_clm, tab_emp, tab_proj, tab_rates = st.tabs([
+    "Daily Timesheet", "Pivot Reports", "Director Dashboard", "Quotes & Claims", "Employees", "Projects", "Allowance Rates"
 ])
+
+
+
 
 with tab_ts:
     if st.session_state.pop("clear_ts", False):
@@ -148,6 +160,11 @@ with tab_ts:
 
 with tab_piv:
     render_reports_tab(conn)
+with tab_dir:
+    render_director_tab(conn, proj_df)
+
+with tab_clm:
+    render_claims_tab(conn, proj_df)
 
 
 render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row)
