@@ -12,6 +12,8 @@ from payroll_engine import (
 from reports_tab import render_reports_tab
 from claims_tab import render_claims_tab
 from director_tab import render_director_tab
+from gantt_tab import render_gantt_tab
+
 
 st.set_page_config(page_title="Payroll & Site Manager", layout="wide")
 st.title("Payroll & Site Manager")
@@ -43,11 +45,15 @@ for _, r in proj_df.iterrows():
         "segments": segs + p_vars
     }
 
-tab_ts, tab_piv, tab_dir, tab_clm, tab_emp, tab_proj, tab_rates = st.tabs([
-    "Daily Timesheet", "Pivot Reports", "Director Dashboard", "Quotes & Claims", "Employees", "Projects", "Allowance Rates"
+tab_ts, tab_piv, tab_dir, tab_gnt, tab_clm, tab_emp, tab_proj, tab_rates = st.tabs([
+    "Daily Timesheet", "Pivot Reports", "Director Dashboard", "Project Gantt", "Quotes & Claims", "Employees", "Projects", "Allowance Rates"
 ])
 
 
+
+
+with tab_gnt:
+    render_gantt_tab(conn, proj_df)
 
 
 with tab_ts:
@@ -162,6 +168,7 @@ with tab_piv:
     render_reports_tab(conn)
 with tab_dir:
     render_director_tab(conn, proj_df)
+
 
 with tab_clm:
     render_claims_tab(conn, proj_df)
