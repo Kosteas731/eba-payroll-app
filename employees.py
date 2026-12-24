@@ -1,3 +1,5 @@
+from calendar_engine import get_scheduled_day_override, render_calendar_manager
+
 import datetime
 import pandas as pd
 import streamlit as st
@@ -134,30 +136,93 @@ with tab_ts:
         if preview_rows:
             st.subheader("Live CarClass Breakdown Preview")
             st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
-
-        b1, b2, b3 = st.columns([2, 2, 2])
+        b_rep, b1, b2, b3 = st.columns([2.2, 1.8, 1.8, 1.8])
+        with b_rep:
+            rep_choice = st.selectbox(
+                "Repeat Shift Across Weekdays",
+                [
+                    "1 Day (Selected Date Only)",
+                    "3 Business Days (+2 Weekdays)",
+                    "4 Business Days (+3 Weekdays)",
+                    "5 Business Days (Full Wed–Tue Week)",
+                ],
+                key="ts_rep_choice"
+            )
         with b1:
+            st.write("")
+            st.write("")
             if st.button("Submit to Data_Sheet", type="primary", disabled=(not preview_rows)):
-                for row_dict in preview_rows:
-                    cols = ", ".join(row_dict.keys())
-                    placeholders = ", ".join(["?"] * len(row_dict))
-                    conn.execute(f"INSERT INTO data_sheet ({cols}) VALUES ({placeholders})", list(row_dict.values()))
+                target_days = int(rep_choice.split()[0])
+                dates_to_run = []
+                cur_dt = st.session_state.work_date
+                while len(dates_to_run) < target_days and cur_dt <= wk_end:
+                    if cur_dt.weekday() < 5:  # Mon-Fri only
+                        dates_to_run.append(cur_dt)
+                    cur_dt += datetime.timedelta(days=1)
+
+                saved_summary = []
+                skipped_dates = []
+                for run_dt in dates_to_run:
+                    d_str = run_dt.strftime("%Y-%m-%d")
+                    existing = pd.read_sql_query(
+                        "SELECT COUNT(*) AS cnt FROM data_sheet WHERE employee_name=? AND date_worked=?",
+                        conn, params=(selected_emp, d_str)
+                    ).iloc[0]["cnt"]
+                    if existing > 0:
+                        skipped_dates.append(run_dt.strftime("%a %d/%m"))
+                        continue
+
+                    override = get_scheduled_day_override(conn, selected_emp, run_dt)
+                    if override:
+                        ov_type, ov_note = override
+                        std_hrs = sum(x["hours"] for x in active_lines)
+                        lines_for_day = [{
+                            "project": ov_type,
+                            "department": ov_type,
+                            "hours": min(std_hrs, 8.0),
+                            "is_site": False,
+                            "floor": "None",
+                        }]
+                        day_tag = f"{run_dt.strftime('%a %d/%m')} [{ov_type}]"
+                    else:
+                        lines_for_day = active_lines
+                        day_tag = f"{run_dt.strftime('%a %d/%m')} [Work]"
+
+                    day_rows = calculate_timesheet_lines(
+                        emp_record, run_dt, lines_for_day, projects_lookup, rates_row, class_ratios
+                    )
+                    for row_dict in day_rows:
+                        cols = ", ".join(row_dict.keys())
+                        placeholders = ", ".join(["?"] * len(row_dict))
+                        conn.execute(f"INSERT INTO data_sheet ({cols}) VALUES ({placeholders})", list(row_dict.values()))
+                    saved_summary.append(day_tag)
+
                 conn.commit()
                 st.cache_data.clear()
                 st.session_state["clear_ts"] = True
-                st.session_state["ts_saved_msg"] = f"Saved {len(preview_rows)} line(s) for {selected_emp} and cleared lines!"
+                msg = f"Saved {selected_emp}: {', '.join(saved_summary)}."
+                if skipped_dates:
+                    msg += f" (Skipped existing entries on: {', '.join(skipped_dates)})"
+                st.session_state["ts_saved_msg"] = msg
                 st.rerun()
+
         with b2:
+            st.write("")
+            st.write("")
             if st.button("Clear Lines (Keep Name & Date)"):
                 st.session_state["clear_ts"] = True
                 st.rerun()
         with b3:
+            st.write("")
+            st.write("")
             if st.button("Delete Day Entries"):
                 date_str = st.session_state.work_date.strftime("%Y-%m-%d")
                 cur = conn.execute("DELETE FROM data_sheet WHERE employee_name=? AND date_worked=?", (selected_emp, date_str))
                 conn.commit()
                 st.info(f"Deleted {cur.rowcount} entry(s).")
                 st.rerun()
+
+       
 
         st.divider()
         st.subheader("Recent Data_Sheet Records (Last 20)")
@@ -172,6 +237,8 @@ with tab_dir:
 
 with tab_clm:
     render_claims_tab(conn, proj_df)
+with tab_rates:
+    render_calendar_manager(conn, emp_df)
 
 
 render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row)

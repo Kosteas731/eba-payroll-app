@@ -20,6 +20,20 @@ def render_gantt_tab(conn, proj_df):
         WHERE COALESCE(e.position, 'Qualified') NOT IN ('Draft', 'Admin')
         GROUP BY d.project, d.department
     """, conn)
+    latest_crew_df = pd.read_sql_query("""
+        SELECT d.employee_name AS Employee, d.project AS Project, d.department AS Segment, d.date_worked AS Last_Worked
+        FROM data_sheet d
+        JOIN (
+            SELECT employee_name, MAX(date_worked) AS max_dt
+            FROM data_sheet
+            GROUP BY employee_name
+        ) latest ON d.employee_name = latest.employee_name AND d.date_worked = latest.max_dt
+        LEFT JOIN employees e ON d.employee_name = e.name
+        WHERE COALESCE(e.position, 'Qualified') NOT IN ('Draft', 'Admin')
+        GROUP BY d.employee_name
+        ORDER BY d.project, d.employee_name
+    """, conn)
+
 
     q_df = pd.read_sql_query("""
         SELECT project_name AS Project, mapped_seg AS Segment,
@@ -60,6 +74,9 @@ def render_gantt_tab(conn, proj_df):
         for pname in proj_df["project_name"].tolist():
             p_act = act_df[act_df["Project"] == pname]
             p_q = q_df[q_df["Project"] == pname]
+            cur_names = latest_crew_df[latest_crew_df["Project"] == pname]["Employee"].tolist()
+            crew_list_str = ", ".join(cur_names) if cur_names else "None currently assigned"
+
 
             q_tot = float(p_q["Quoted_Hrs"].sum()) if not p_q.empty else 0.0
             a_tot = float(p_act["Actual_Hrs"].sum()) if not p_act.empty else 0.0
@@ -99,6 +116,7 @@ def render_gantt_tab(conn, proj_df):
                 "Quoted_Hrs": round(q_tot, 1),
                 "Actual_Hrs": round(a_tot, 1),
                 "Crew": crew_max,
+                "Crew_Names": crew_list_str,
                 "Label": f"{pct_done:.0f}% ({crew_max} crew)"
             })
 
@@ -113,7 +131,8 @@ def render_gantt_tab(conn, proj_df):
                 "Quoted_Hrs": float(sim_weeks * sim_crew * 38),
                 "Actual_Hrs": 0.0,
                 "Crew": sim_crew,
-                "Label": f"Planned ({sim_crew} crew)"
+                "Label": f"Planned ({sim_crew} crew)",
+                "Crew_Names": f"TBD ({sim_crew} tradies needed)"
             })
 
         g_df = pd.DataFrame(rows).sort_values("Start")
@@ -123,7 +142,7 @@ def render_gantt_tab(conn, proj_df):
         )
 
         base = alt.Chart(g_df).encode(
-            y=alt.Y("Task:N", title=None, sort=g_df["Task"].tolist()),
+            y=alt.Y("Task:N", title=None, sort=g_df["Task"].tolist(), axis=alt.Axis(labelLimit=240)),
             tooltip=[
                 alt.Tooltip("Task:N", title="Project"),
                 alt.Tooltip("Status:N", title="Status"),
@@ -132,9 +151,11 @@ def render_gantt_tab(conn, proj_df):
                 alt.Tooltip("Pct_Complete:N", title="Progress"),
                 alt.Tooltip("Quoted_Hrs:Q", title="Quoted Hrs"),
                 alt.Tooltip("Actual_Hrs:Q", title="Actual Hrs"),
-                alt.Tooltip("Crew:Q", title="Peak Crew")
+                alt.Tooltip("Crew:Q", title="Peak Crew"),
+                alt.Tooltip("Crew_Names:N", title="Current Crew On Site")
             ]
         )
+
 
         bars = base.mark_bar(height=26, cornerRadius=4).encode(
             x=alt.X("Start:T", title="Timeline", axis=alt.Axis(format="%d %b")),
@@ -179,6 +200,11 @@ def render_gantt_tab(conn, proj_df):
             ]
         ) + today_rule
         st.altair_chart(crew_chart.properties(height=200), use_container_width=True)
+        st.markdown("**👷‍♂️ Current Crew Deployment (Latest Site Worked per Employee)**")
+        if not latest_crew_df.empty:
+            st.dataframe(latest_crew_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No active site crew deployments recorded yet.")
 
     else:
         p_act = act_df[act_df["Project"] == sel_proj]

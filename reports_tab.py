@@ -1,6 +1,8 @@
+from payroll_diary import render_payroll_diary
 import datetime
 import sqlite3
 import pandas as pd
+
 
 import streamlit as st
 from payroll_engine import get_tuesday_week_ending
@@ -239,3 +241,5 @@ def render_reports_tab(conn):
 
         st.dataframe(piv, use_container_width=True, hide_index=True)
 
+    emp_df = pd.read_sql_query("SELECT * FROM employees ORDER BY name", conn)
+    render_payroll_diary(conn, emp_df, selected_week_ending=sel_week)
