@@ -42,7 +42,8 @@ def render_calendar_manager(conn, emp_df):
             raw_txt = ics_file.getvalue().decode("utf-8", errors="ignore")
             ph_label = next((x for x in LEAVE_PROJECTS if "public" in x.lower() or "holiday" in x.lower()), "Public Holiday")
             rdo_label = next((x for x in LEAVE_PROJECTS if "rdo" in x.lower()), "RDO")
-            al_label = next((x for x in LEAVE_PROJECTS if "annual" in x.lower()), "Annual Leave")
+            al_label = next((x for x in LEAVE_PROJECTS if "holiday pay" in x.lower() or "annual" in x.lower()), "HOLIDAY PAY")
+
 
             imported = []
             start_dt, end_dt, cur_sum = None, None, ""

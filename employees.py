@@ -1,4 +1,7 @@
 from calendar_engine import get_scheduled_day_override, render_calendar_manager
+from site_checkin import check_role_access, get_pending_checkin_count, render_approvals_tab, render_mobile_checkin_tab
+
+
 
 import datetime
 import pandas as pd
@@ -47,15 +50,27 @@ for _, r in proj_df.iterrows():
         "segments": segs + p_vars
     }
 
-tab_ts, tab_piv, tab_dir, tab_gnt, tab_clm, tab_emp, tab_proj, tab_rates = st.tabs([
-    "Daily Timesheet", "Pivot Reports", "Director Dashboard", "Project Gantt", "Quotes & Claims", "Employees", "Projects", "Allowance Rates"
+pending_cnt = get_pending_checkin_count(conn)
+app_tab_label = f"✅ Approvals ({pending_cnt})" if pending_cnt > 0 else "✅ Approvals"
+
+role, locked_user = check_role_access(conn, emp_df)
+if role == "crew":
+    render_mobile_checkin_tab(conn, emp_df, projects_lookup, locked_emp=locked_user)
+    st.stop()
+
+tab_chk, tab_app, tab_ts, tab_piv, tab_dir, tab_gnt, tab_clm, tab_emp, tab_proj, tab_rates = st.tabs([
+    "📱 Site Check-In", "✅ Approvals", "Daily Timesheet", "Pivot Reports", "Director Dashboard", "Project Gantt", "Quotes & Claims", "Employees", "Projects", "Allowance Rates"
 ])
-
-
 
 
 with tab_gnt:
     render_gantt_tab(conn, proj_df)
+
+with tab_chk:
+    render_mobile_checkin_tab(conn, emp_df, projects_lookup)
+
+with tab_app:
+    render_approvals_tab(conn, emp_df, projects_lookup, rates_row, class_ratios)
 
 
 with tab_ts:
@@ -67,7 +82,10 @@ with tab_ts:
             st.session_state[f"proj_block_{b}"] = "None"
 
     if "ts_saved_msg" in st.session_state:
+
+
         st.success(st.session_state.pop("ts_saved_msg"))
+    
 
     if emp_df.empty or proj_df.empty:
         st.warning("Add at least one Employee and one Project first!")
@@ -121,9 +139,11 @@ with tab_ts:
                     with c_site:
                         st.write("")
                         st.write("")
-                        site_val = st.checkbox("Site", value=(proj_choice not in ["None"] + LEAVE_PROJECTS), key=f"site_{line_num}", disabled=(proj_choice == "None"))
+                        is_factory = st.checkbox("Factory", value=False, key=f"fac_{line_num}", disabled=(proj_choice == "None"))
+                        site_val = not is_factory
                     with c_floor:
-                        floor_val = st.selectbox("Floor Height", FLOOR_OPTIONS, key=f"floor_{line_num}", disabled=(proj_choice == "None" or not site_val))
+                        floor_val = st.selectbox("Floor Height", FLOOR_OPTIONS, key=f"floor_{line_num}", disabled=(proj_choice == "None" or is_factory))
+
 
                     if proj_choice != "None" and hrs_val > 0:
                         running_total_hrs += hrs_val
@@ -133,9 +153,18 @@ with tab_ts:
         emp_record = emp_df[emp_df["name"] == selected_emp].iloc[0].to_dict()
         preview_rows = calculate_timesheet_lines(emp_record, st.session_state.work_date, active_lines, projects_lookup, rates_row, class_ratios) if active_lines else []
 
+        edited_preview_df = pd.DataFrame()
         if preview_rows:
-            st.subheader("Live CarClass Breakdown Preview")
-            st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
+            st.subheader("Live CarClass Breakdown Preview (Editable for One-Off EBA Overrides)")
+            st.caption("Tip: Click any cell below (e.g., set Ord Hours & RDO Accrual to 0 and Double Time to 8 for RDO work) before submitting.")
+            edited_preview_df = st.data_editor(
+                pd.DataFrame(preview_rows),
+                use_container_width=True,
+                hide_index=True,
+                disabled=["line_no", "employee_name", "date_worked", "week_ending"],
+                key="ts_preview_editor"
+            )
+
         b_rep, b1, b2, b3 = st.columns([2.2, 1.8, 1.8, 1.8])
         with b_rep:
             rep_choice = st.selectbox(
@@ -151,7 +180,7 @@ with tab_ts:
         with b1:
             st.write("")
             st.write("")
-            if st.button("Submit to Data_Sheet", type="primary", disabled=(not preview_rows)):
+            if st.button("Submit to Data_Sheet", type="primary", disabled=edited_preview_df.empty):
                 target_days = int(rep_choice.split()[0])
                 dates_to_run = []
                 cur_dt = st.session_state.work_date
@@ -159,6 +188,10 @@ with tab_ts:
                     if cur_dt.weekday() < 5:  # Mon-Fri only
                         dates_to_run.append(cur_dt)
                     cur_dt += datetime.timedelta(days=1)
+
+                # Check if user manually edited the preview table
+                orig_df = pd.DataFrame(preview_rows)
+                is_manual_override = not edited_preview_df.equals(orig_df)
 
                 saved_summary = []
                 skipped_dates = []
@@ -172,25 +205,36 @@ with tab_ts:
                         skipped_dates.append(run_dt.strftime("%a %d/%m"))
                         continue
 
-                    override = get_scheduled_day_override(conn, selected_emp, run_dt)
-                    if override:
-                        ov_type, ov_note = override
-                        std_hrs = sum(x["hours"] for x in active_lines)
-                        lines_for_day = [{
-                            "project": ov_type,
-                            "department": ov_type,
-                            "hours": min(std_hrs, 8.0),
-                            "is_site": False,
-                            "floor": "None",
-                        }]
-                        day_tag = f"{run_dt.strftime('%a %d/%m')} [{ov_type}]"
+                    if is_manual_override:
+                        day_rows = edited_preview_df.to_dict(orient="records")
+                        new_wk_end = get_tuesday_week_ending(run_dt).strftime("%Y-%m-%d")
+                        for r in day_rows:
+                            r["date_worked"] = d_str
+                            r["week_ending"] = new_wk_end
+                        day_tag = f"{run_dt.strftime('%a %d/%m')} [Manual Override]"
                     else:
-                        lines_for_day = active_lines
-                        day_tag = f"{run_dt.strftime('%a %d/%m')} [Work]"
+                        override = get_scheduled_day_override(conn, selected_emp, run_dt)
+                        if override:
+                            ov_type, ov_note = override
+                            std_hrs = sum(x["hours"] for x in active_lines)
+                            ov_hrs = 7.2 if "rdo" in ov_type.lower() else min(std_hrs, 8.0)
+                            lines_for_day = [{
+                                "project": ov_type,
+                                "department": ov_type,
+                                "hours": ov_hrs,
+                                "is_site": active_lines[0]["is_site"],
+                                "floor": "None",
+                            }]
+                            day_tag = f"{run_dt.strftime('%a %d/%m')} [{ov_type}]"
+                        else:
+                            lines_for_day = active_lines
+                            day_tag = f"{run_dt.strftime('%a %d/%m')} [Work]"
 
-                    day_rows = calculate_timesheet_lines(
-                        emp_record, run_dt, lines_for_day, projects_lookup, rates_row, class_ratios
-                    )
+
+                        day_rows = calculate_timesheet_lines(
+                            emp_record, run_dt, lines_for_day, projects_lookup, rates_row, class_ratios
+                        )
+
                     for row_dict in day_rows:
                         cols = ", ".join(row_dict.keys())
                         placeholders = ", ".join(["?"] * len(row_dict))
@@ -205,6 +249,7 @@ with tab_ts:
                     msg += f" (Skipped existing entries on: {', '.join(skipped_dates)})"
                 st.session_state["ts_saved_msg"] = msg
                 st.rerun()
+
 
         with b2:
             st.write("")
@@ -239,6 +284,28 @@ with tab_clm:
     render_claims_tab(conn, proj_df)
 with tab_rates:
     render_calendar_manager(conn, emp_df)
+with tab_emp:
+    st.subheader("🔐 Crew Site Check-In PINs (Mobile Access)")
+    st.caption("Assign a unique 4-digit PIN to each employee so they can sign in to their Site Check-In screen on site.")
+
+    pin_df = pd.read_sql_query(
+        "SELECT name AS Employee, position AS Role, COALESCE(pin_code, '1234') AS Site_PIN FROM employees ORDER BY name",
+        conn
+    )
+    edited_pins = st.data_editor(
+        pin_df,
+        use_container_width=True,
+        hide_index=True,
+        disabled=["Employee", "Role"],
+        key="emp_pin_editor"
+    )
+    if st.button("💾 Save Employee PINs", key="save_emp_pins"):
+        for _, r in edited_pins.iterrows():
+            clean_pin = str(r["Site_PIN"]).strip() or "1234"
+            conn.execute("UPDATE employees SET pin_code = ? WHERE name = ?", (clean_pin, r["Employee"]))
+        conn.commit()
+        st.success("Updated employee Site Check-In PINs!")
+        st.rerun()
 
 
 render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row)

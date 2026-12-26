@@ -121,6 +121,9 @@ def calculate_timesheet_lines(emp_row: dict, work_date: datetime.date, lines: li
         rdo_true, sick_true = (proj == "RDO"), (proj == "SICK PAY")
         pub_hol, hol_true = (proj == "PUBLIC HOLIDAY"), (proj == "HOLIDAY PAY")
         is_leave = rdo_true or sick_true or pub_hol or hol_true
+        if rdo_true:
+            hrs = min(hrs, 7.2)
+            speed = round(previous + hrs, 4)
 
         is_qualified = (emp_position == "Qualified")
         do_calc_allow = bool(is_site and is_qualified and not is_leave)
