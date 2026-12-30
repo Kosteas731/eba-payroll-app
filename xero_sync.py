@@ -14,10 +14,8 @@ XERO_TOKEN_URL = f"{_P}identity.{_X}/connect/token"
 XERO_CONNECTIONS_URL = f"{_P}api.{_X}/connections"
 XERO_PAYROLL_BASE = f"{_P}api.{_X}/payroll.xro/1.0"
 
-
-
-
 XERO_SCOPES = "offline_access openid profile email payroll.employees.read payroll.payruns payroll.payslip payroll.settings.read payroll.timesheets"
+
 
 def ensure_xero_settings_table(conn):
     conn.execute("""
@@ -25,7 +23,7 @@ def ensure_xero_settings_table(conn):
             id INTEGER PRIMARY KEY CHECK (id = 1),
             client_id TEXT DEFAULT '',
             client_secret TEXT DEFAULT '',
-            redirect_uri TEXT DEFAULT 'http://localhost:8501/',
+            redirect_uri TEXT DEFAULT 'https://streamlit.app',
             access_token TEXT DEFAULT '',
             refresh_token TEXT DEFAULT '',
             tenant_id TEXT DEFAULT '',
@@ -36,16 +34,30 @@ def ensure_xero_settings_table(conn):
     conn.execute("INSERT OR IGNORE INTO xero_oauth_config (id) VALUES (1)")
     conn.commit()
 
+
 def get_xero_config(conn) -> dict:
     ensure_xero_settings_table(conn)
     row = pd.read_sql_query("SELECT * FROM xero_oauth_config WHERE id = 1", conn).iloc[0].to_dict()
+    try:
+        if "xero" in st.secrets:
+            sec = st.secrets["xero"]
+            if sec.get("client_id"):
+                row["client_id"] = sec["client_id"]
+            if sec.get("client_secret"):
+                row["client_secret"] = sec["client_secret"]
+            if sec.get("redirect_uri"):
+                row["redirect_uri"] = sec["redirect_uri"]
+    except Exception:
+        pass
     return row
+
 
 def save_xero_config(conn, **kwargs):
     ensure_xero_settings_table(conn)
     sets = ", ".join([f"{k} = ?" for k in kwargs.keys()])
     conn.execute(f"UPDATE xero_oauth_config SET {sets} WHERE id = 1", list(kwargs.values()))
     conn.commit()
+
 
 def exchange_code_for_tokens(conn, auth_code: str, cfg: dict):
     basic_auth = base64.b64encode(f"{cfg['client_id']}:{cfg['client_secret']}".encode()).decode()
@@ -91,6 +103,7 @@ def exchange_code_for_tokens(conn, auth_code: str, cfg: dict):
     )
     return tenant_name
 
+
 def get_valid_access_token(conn) -> tuple[str, str]:
     cfg = get_xero_config(conn)
     if not cfg["access_token"] or not cfg["tenant_id"]:
@@ -129,7 +142,8 @@ def get_valid_access_token(conn) -> tuple[str, str]:
 
     return cfg["access_token"], cfg["tenant_id"]
 
-def xero_api_request(conn, endpoint: str, method: str = "GET", payload: dict | None = None) -> dict:
+
+def xero_api_request(conn, endpoint: str, method: str = "GET", payload: dict | list | None = None) -> dict:
     token, tenant_id = get_valid_access_token(conn)
     url = f"{XERO_PAYROLL_BASE}/{endpoint.lstrip('/')}"
     headers = {
@@ -279,3 +293,65 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
     if skipped_msgs:
         summary += " | Notes: " + "; ".join(skipped_msgs)
     return summary
+
+
+def render_xero_api_panel(conn, payrun_df: pd.DataFrame, week_ending: str):
+    st.divider()
+    st.subheader("🔌 Xero AU Payroll Direct API Sync (Free 1-Click Push)")
+
+    cfg = get_xero_config(conn)
+
+    qp = st.query_params
+    if "code" in qp and cfg.get("client_id") and cfg.get("client_secret"):
+        auth_code = qp["code"]
+        try:
+            org_name = exchange_code_for_tokens(conn, auth_code, cfg)
+            st.query_params.clear()
+            st.success(f"Connected to Xero organisation: **{org_name}**!")
+            cfg = get_xero_config(conn)
+        except Exception as e:
+            st.query_params.clear()
+            st.error(f"Xero OAuth callback failed: {e}")
+
+    with st.expander("⚙️ Xero Developer App Credentials (Client ID & Secret)", expanded=not bool(cfg.get("client_id"))):
+        c1, c2 = st.columns(2)
+        in_cid = c1.text_input("Xero Client ID", value=cfg.get("client_id", ""), type="password")
+        in_csec = c2.text_input("Xero Client Secret", value=cfg.get("client_secret", ""), type="password")
+        in_redir = st.text_input(
+            "Redirect URI (must match Xero Developer Portal)",
+            value=cfg.get("redirect_uri") or "https://streamlit.app"
+        )
+        if st.button("💾 Save Xero App Credentials"):
+            save_xero_config(conn, client_id=in_cid.strip(), client_secret=in_csec.strip(), redirect_uri=in_redir.strip())
+            st.success("Xero credentials saved!")
+            st.rerun()
+
+    col_auth, col_push = st.columns([1, 2])
+
+    with col_auth:
+        if cfg.get("client_id") and cfg.get("client_secret"):
+            auth_params = urllib.parse.urlencode({
+                "response_type": "code",
+                "client_id": cfg["client_id"],
+                "redirect_uri": cfg["redirect_uri"],
+                "scope": XERO_SCOPES,
+                "state": "wage_buddy_xero"
+            })
+            login_url = f"{XERO_AUTH_URL}?{auth_params}"
+            st.link_button("🔗 Connect / Re-Link Xero Org", login_url, use_container_width=True)
+        else:
+            st.button("🔗 Connect / Re-Link Xero Org", disabled=True, use_container_width=True)
+
+    with col_push:
+        is_connected = bool(cfg.get("access_token") and cfg.get("tenant_id"))
+        if is_connected:
+            st.caption(f"✅ Connected Org: **{cfg.get('tenant_name', 'Xero Demo Company')}**")
+            if st.button("🚀 Push Week Directly to Xero Draft Pay Run", type="primary", use_container_width=True):
+                with st.spinner("Syncing timesheets, leave & allowances to Xero Draft Pay Run..."):
+                    try:
+                        msg = push_week_to_xero_draft_payrun(conn, payrun_df, week_ending)
+                        st.success(msg)
+                    except Exception as e:
+                        st.error(str(e))
+        else:
+            st.info("Click **Connect / Re-Link Xero Org** on the left to authorise your Xero Demo Company.")
