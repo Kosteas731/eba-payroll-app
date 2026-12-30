@@ -149,13 +149,12 @@ def xero_api_request(conn, endpoint: str, method: str = "GET", payload: dict | N
         raise RuntimeError(f"Xero API Error ({e.code}): {err_body}")
 def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: str) -> str:
     """
-    Matches employees & earnings rates in Xero AU Payroll, finds or creates the Draft Pay Run
-    for `week_ending`, and writes all EarningsLines + LeaveAccrualLines straight onto each payslip.
+    Matches employees & earnings/leave rates in Xero AU Payroll, finds or creates the Draft Pay Run
+    for `week_ending`, and writes EarningsLines, LeaveEarningsLines & LeaveAccrualLines onto each payslip.
     """
     if payrun_df.empty:
         raise RuntimeError("No payroll rows found for this week.")
 
-    # 1. Fetch Xero Employees & PayItems (EarningsRates + LeaveTypes)
     emp_resp = xero_api_request(conn, "Employees")
     xero_emps = emp_resp.get("Employees", [])
     emp_by_name = {}
@@ -174,14 +173,9 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
         for lt in pay_items.get("LeaveTypes", [])
     }
 
-    # 2. Find matching Draft Pay Run for this week_ending (or create next scheduled draft pay run)
     pr_resp = xero_api_request(conn, "PayRuns")
     payruns = pr_resp.get("PayRuns", [])
-    target_pr = None
-    for pr in payruns:
-        if pr.get("PayRunStatus") == "DRAFT":
-            target_pr = pr
-            break
+    target_pr = next((pr for pr in payruns if pr.get("PayRunStatus") == "DRAFT"), None)
 
     if not target_pr:
         cal_resp = xero_api_request(conn, "PayrollCalendars")
@@ -197,9 +191,9 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
     payslips_summary = pr_detail.get("PayRuns", [{}])[0].get("Payslips", [])
     slip_by_emp_id = {ps["EmployeeID"]: ps["PayslipID"] for ps in payslips_summary}
 
-    # 3. Build & POST Payslip updates for each employee in Wage Buddy's weekly export
     updated_emps = []
     skipped_msgs = []
+    leave_taken_names = {"annual leave", "personal/carer's leave", "rdo"}
 
     for emp_name, grp in payrun_df.groupby("Employee Name"):
         x_emp_id = emp_by_name.get(emp_name.strip().lower())
@@ -220,6 +214,7 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
         }
 
         new_earnings_lines = []
+        new_leave_earnings = []
         new_leave_accruals = []
 
         for _, r in grp.iterrows():
@@ -235,6 +230,18 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
                         "NumberOfUnits": units,
                         "AutoCalculate": False
                     })
+                continue
+
+            if key_l in leave_taken_names:
+                lt_id = leave_by_name.get(key_l)
+                if lt_id:
+                    new_leave_earnings.append({
+                        "LeaveTypeID": lt_id,
+                        "NumberOfUnits": units,
+                        "PayOutType": "DEFAULT"
+                    })
+                else:
+                    skipped_msgs.append(f"{emp_name}: '{item_lbl}' missing in Xero Leave Types")
                 continue
 
             er_id = rate_by_name.get(key_l)
@@ -254,6 +261,8 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
             "EmployeeID": x_emp_id,
             "EarningsLines": new_earnings_lines
         }]
+        if new_leave_earnings:
+            update_payload[0]["LeaveEarningsLines"] = new_leave_earnings
         if new_leave_accruals:
             update_payload[0]["LeaveAccrualLines"] = new_leave_accruals
 
@@ -271,7 +280,6 @@ def render_xero_api_panel(conn, payrun_df: pd.DataFrame, sel_week: str):
     st.subheader("🔌 Xero AU Payroll Direct API Sync (Free 1-Click Push)")
     cfg = get_xero_config(conn)
 
-    # Catch OAuth callback code automatically when Xero redirects back to localhost:8501 or Streamlit Cloud
     qp = st.query_params
     if "code" in qp and cfg["client_id"] and cfg["client_secret"]:
         auth_code = qp["code"]
@@ -291,10 +299,9 @@ def render_xero_api_panel(conn, payrun_df: pd.DataFrame, sel_week: str):
         in_red = c3.selectbox(
             "Active Redirect URI",
             ["http://localhost:8501/", _LIVE_URI],
-            index=1,
+            index=0 if cfg["redirect_uri"] == "http://localhost:8501/" else 1,
             key="xero_red_in"
         )
-
         if st.button("💾 Save Xero App Credentials", key="save_xero_creds"):
             save_xero_config(conn, client_id=in_cid.strip(), client_secret=in_sec.strip(), redirect_uri=in_red)
             st.success("Saved Xero API credentials locally!")
@@ -317,7 +324,7 @@ def render_xero_api_panel(conn, payrun_df: pd.DataFrame, sel_week: str):
             if cfg["tenant_id"]:
                 st.success(f"Linked Org: **{cfg['tenant_name']}** — Ready to push!")
                 if st.button("🚀 Push Week Directly to Xero Draft Pay Run", type="primary", use_container_width=True, key="push_xero_btn"):
-                    with st.spinner("Pushing hours, overtime, RDO accruals & EBA allowances to Xero AU Payroll..."):
+                    with st.spinner("Pushing hours, overtime, leave, RDOs & EBA allowances to Xero AU Payroll..."):
                         try:
                             res_msg = push_week_to_xero_draft_payrun(conn, payrun_df, sel_week)
                             st.success(res_msg)
