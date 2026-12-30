@@ -1,3 +1,4 @@
+import re
 import pandas as pd
 import streamlit as st
 
@@ -40,6 +41,62 @@ def auto_parse_messy_quote(uploaded_file, default_type: str = "Site") -> pd.Data
                     return df_out.groupby(["Segment", "Work_Type"], as_index=False)["Hours"].sum().round(2)
     return pd.DataFrame(columns=["Segment", "Work_Type", "Hours"])
 
+def auto_parse_progress_claim(uploaded_file) -> pd.DataFrame:
+    fname = uploaded_file.name.lower()
+    sheets = [pd.read_csv(uploaded_file, header=None)] if fname.endswith(".csv") else [
+        pd.ExcelFile(uploaded_file).parse(s, header=None) for s in pd.ExcelFile(uploaded_file).sheet_names
+    ]
+
+    for raw in sheets:
+        val_col, tot_cols = None, []
+        for r_idx in range(min(10, len(raw))):
+            row_vals = [str(v).strip().lower() for v in raw.iloc[r_idx].tolist()]
+            if "item value" in row_vals:
+                val_col = row_vals.index("item value")
+                tot_cols = [i for i, v in enumerate(row_vals) if v == "total to date"]
+                break
+
+        if val_col is not None and tot_cols:
+            latest_tot_col = tot_cols[-1]
+            rows = []
+            for _, r in raw.iterrows():
+                code = str(r[0]).strip() if pd.notna(r[0]) else ""
+                m = re.match(r"^(\d+)\.(\d+)$", code)
+                if not m:
+                    continue
+                lvl_num, sub_num = int(m.group(1)), int(m.group(2))
+                item_val = pd.to_numeric(str(r[val_col]).replace("$", "").replace(",", ""), errors="coerce")
+                tot_done = pd.to_numeric(str(r[latest_tot_col]).replace("$", "").replace(",", ""), errors="coerce")
+                if pd.isna(item_val) or item_val <= 0:
+                    continue
+                tot_done = 0.0 if pd.isna(tot_done) else float(tot_done)
+                seg = f"S{10 + lvl_num}" if lvl_num <= 8 else f"V{sub_num}"
+                rows.append({"Segment": seg, "Item_Value": float(item_val), "Claimed_To_Date": tot_done})
+
+            if rows:
+                df_c = pd.DataFrame(rows)
+                grp = df_c.groupby("Segment", as_index=False)[["Item_Value", "Claimed_To_Date"]].sum()
+                grp["Pct_Claimed"] = ((grp["Claimed_To_Date"] / grp["Item_Value"]) * 100.0).clip(0.0, 100.0).round(0)
+                return grp[["Segment", "Item_Value", "Claimed_To_Date", "Pct_Claimed"]]
+
+        for r_idx in range(min(15, len(raw))):
+            row_vals = [str(v).strip().lower() for v in raw.iloc[r_idx].tolist()]
+            seg_c = next((i for i, v in enumerate(row_vals) if v in ["segment", "seg", "cost code"]), None)
+            pct_c = next((i for i, v in enumerate(row_vals) if "%" in v or "pct" in v or "complete" in v or "claimed" in v), None)
+            if seg_c is not None and pct_c is not None:
+                rows = []
+                for _, r in raw.iloc[r_idx + 1:].iterrows():
+                    seg = str(r[seg_c]).strip().upper()
+                    if not re.match(r"^(S\d+|V\d+)$", seg):
+                        continue
+                    p_val = pd.to_numeric(str(r[pct_c]).replace("%", "").strip(), errors="coerce")
+                    if pd.notna(p_val):
+                        pct_norm = float(p_val) * 100.0 if 0 < float(p_val) <= 1.0 else float(p_val)
+                        rows.append({"Segment": seg, "Item_Value": 0.0, "Claimed_To_Date": 0.0, "Pct_Claimed": round(min(pct_norm, 100.0), 0)})
+                if rows:
+                    return pd.DataFrame(rows).groupby("Segment", as_index=False).last()
+
+    return pd.DataFrame(columns=["Segment", "Item_Value", "Claimed_To_Date", "Pct_Claimed"])
 def render_claims_tab(conn, proj_df):
     st.subheader("Director Quote vs. Actual Hours Radar (Excludes Draft/Admin)")
     if proj_df.empty:
@@ -78,8 +135,6 @@ def render_claims_tab(conn, proj_df):
         comp["Total_Actual"] = (comp["Fac_Actual"] + comp["Site_Actual"]).round(2)
         comp["Total_Rem"] = (comp["Total_Quoted"] - comp["Total_Actual"]).round(2)
 
-        
-
         active_charts = [x for x in ["Site" if show_site else None, "Factory" if show_fac else None] if x]
         if active_charts:
             cols = st.columns(len(active_charts))
@@ -103,6 +158,7 @@ def render_claims_tab(conn, proj_df):
             st.dataframe(comp[cols_order].round(2), use_container_width=True, hide_index=True)
     else:
         st.info("No quote or trade hours recorded for this project yet. Open the uploader below to load a quote.")
+
     st.divider()
     st.markdown("#### PM Progress Claim (% Complete per Segment — Drives Director Forecast)")
     pm_df = pd.read_sql_query("""
@@ -117,7 +173,8 @@ def render_claims_tab(conn, proj_df):
             use_container_width=True,
             hide_index=True,
             disabled=["Segment", "Type", "Quoted_Hrs"],
-            column_config={"Pct_Claimed": st.column_config.NumberColumn("% Claimed", min_value=0.0, max_value=100.0, step=5.0, format="%.1f%%")}
+            column_config={"Pct_Claimed": st.column_config.NumberColumn("% Claimed", min_value=0.0, max_value=100.0, step=5.0, format="%.0f%%")},
+            key=f"pm_ed_{sel_proj}_{int(pm_df['Pct_Claimed'].sum())}"
         )
         if st.button("💾 Save % Claimed for Director Forecast", type="primary"):
             for _, r in ed_pm.iterrows():
@@ -128,6 +185,44 @@ def render_claims_tab(conn, proj_df):
             conn.commit()
             st.success("Updated % Claimed — Director Dashboard forecast refreshed!")
             st.rerun()
+
+        with st.expander("📤 Upload Monthly Builder Progress Claim (.xlsx / .csv)", expanded=False):
+            st.caption("Supports multi-column builder progress claim schedules (1.1–8.9 + Claim 1..N) or simple Segment + % tables.")
+            claim_up = st.file_uploader("Drop Progress Claim Spreadsheet (.xlsx / .csv)", type=["xlsx", "xlsm", "csv"], key="prog_claim_up")
+            if claim_up is not None:
+                parsed_claim = auto_parse_progress_claim(claim_up)
+                if parsed_claim.empty:
+                    st.error("Could not detect Segment / Level claim rows in that file.")
+                else:
+                    st.success(f"Extracted value-weighted % Complete across {len(parsed_claim)} segment(s)!")
+                    st.dataframe(
+                        parsed_claim,
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Item_Value": st.column_config.NumberColumn("Item Value", format="$%,.0f"),
+                            "Claimed_To_Date": st.column_config.NumberColumn("Claimed To Date", format="$%,.0f"),
+                            "Pct_Claimed": st.column_config.NumberColumn("% Claimed", format="%.0f%%"),
+                        }
+                    )
+                    if st.button("🚀 Apply Claim % to Project Forecast", type="primary", key="apply_prog_claim"):
+                        for _, cr in parsed_claim.iterrows():
+                            seg_code = cr["Segment"]
+                            pct_val = float(cr["Pct_Claimed"])
+                            item_val = float(cr.get("Item_Value", 0.0))
+
+                            cur = conn.execute(
+                                "UPDATE claim_items SET curr_pct=? WHERE project_name=? AND mapped_seg=?",
+                                (pct_val, sel_proj, seg_code)
+                            )
+                            if cur.rowcount == 0 and (seg_code.startswith("V") or item_val > 0):
+                                conn.execute(
+                                    "INSERT INTO claim_items (project_name, item_code, description, mapped_seg, quoted_hrs, item_value, prev_pct, curr_pct, work_type) VALUES (?, ?, 'Claim Variation', ?, 0.0, ?, 0.0, ?, 'Site')",
+                                    (sel_proj, seg_code, seg_code, item_val, pct_val)
+                                )
+                        conn.commit()
+                        st.success("Applied uploaded progress claim % (including new variations) to Director Dashboard & Project Gantt!")
+                        st.rerun()
 
     st.divider()
     with st.expander("📥 Admin / Estimator: Upload or Update Quote Excel", expanded=(q_raw.empty and a_raw.empty)):
@@ -151,3 +246,4 @@ def render_claims_tab(conn, proj_df):
                         )
                     conn.commit()
                     st.rerun()
+

@@ -1,9 +1,8 @@
+from xero_sync import render_xero_api_panel
 from payroll_diary import render_payroll_diary
 import datetime
 import sqlite3
 import pandas as pd
-
-
 import streamlit as st
 from payroll_engine import get_tuesday_week_ending
 
@@ -25,10 +24,59 @@ SHORT_LABELS = {
     "meal_allowance": "Meal All", "height_allowance": "Hght All"
 }
 
+XERO_PAY_ITEM_MAP = [
+    ("ord_rdo_hrs", "Ordinary Hours"),
+    ("overtime_1_5x", "Overtime Hours x1.5"),
+    ("double_time_2x", "Double Time"),
+    ("public_holiday_hrs", "Public Holiday"),
+    ("rdo_pay_hrs", "RDO"),
+    ("holiday_pay_hrs", "Annual Leave"),
+    ("sick_pay_hrs", "Personal/Carer's Leave"),
+    ("cert_allowance", "Cert Allow"),
+    ("dirt_allowance", "Dirt Allowance"),
+    ("first_aid_allowance", "First Aid"),
+    ("height_allowance", "Height Allowance"),
+    ("higher_qual_allowance", "Higher Qualification"),
+    ("meal_allowance", "Meal Allowance"),
+    ("site_allowance", "Site Allowance"),
+    ("travel_allowance", "Travel Allowance"),
+    ("rdo_accrual", "RDO Accrual"),
+]
+
 @st.cache_data(ttl=15)
 def load_all_datasheet():
     with sqlite3.connect("payroll.db") as c:
         return pd.read_sql_query("SELECT * FROM data_sheet", c)
+
+def build_xero_payrun_export(fdf: pd.DataFrame, week_ending: str) -> pd.DataFrame:
+    """Produces a clean, job-free Pre-Payroll Audit Trail & Xero/MYOB CSV."""
+    pay_cols = [col for col, _ in XERO_PAY_ITEM_MAP]
+    emp_totals = fdf.groupby("employee_name", as_index=False)[pay_cols].sum().round(2)
+
+    wk_end_dt = pd.to_datetime(week_ending)
+    wk_start_dt = wk_end_dt - datetime.timedelta(days=6)
+    period_str = f"{wk_start_dt.strftime('%d/%m/%Y')} - {wk_end_dt.strftime('%d/%m/%Y')}"
+
+    rows = []
+    for _, r in emp_totals.sort_values("employee_name").iterrows():
+        full_name = str(r["employee_name"]).strip()
+        parts = full_name.split(" ", 1)
+        first_name = parts[0]
+        last_name = parts[1] if len(parts) > 1 else ""
+
+        for src_col, xero_item in XERO_PAY_ITEM_MAP:
+            units = round(float(r[src_col]), 2)
+            if units > 0:
+                rows.append({
+                    "Employee Name": full_name,
+                    "First Name": first_name,
+                    "Last Name": last_name,
+                    "Pay Period": period_str,
+                    "Week Ending": wk_end_dt.strftime("%Y-%m-%d"),
+                    "Pay Item": xero_item,
+                    "Units": units,
+                })
+    return pd.DataFrame(rows)
 
 def build_xero_pivot_with_subtotals(fdf: pd.DataFrame, hide_zero_cols: bool = True) -> pd.DataFrame:
     grouped = (
@@ -63,7 +111,6 @@ def build_xero_pivot_with_subtotals(fdf: pd.DataFrame, hide_zero_cols: bool = Tr
     grand = {col: round(grouped[col].sum(), 2) for col in active_num_cols}
     rows.append({"employee_name": "Grand Total", "genre": "", "emp_status": "", "date_worked": "", **grand})
     return pd.DataFrame(rows).rename(columns=SHORT_LABELS)
-
 def render_compact_xero_html(piv_df: pd.DataFrame) -> str:
     html = """
     <style>
@@ -101,9 +148,6 @@ def render_compact_xero_html(piv_df: pd.DataFrame) -> str:
         html += "</tr>"
     html += "</tbody></table></div>"
     return html
-
-
-
 
 def render_reports_tab(conn):
     view = st.radio(
@@ -180,8 +224,10 @@ def render_reports_tab(conn):
         st.info("No records in Data_Sheet yet. Submit a timesheet or import your Excel workbook!")
         return
 
+    current_tue = get_tuesday_week_ending(datetime.date.today())
+    sel_week = current_tue.strftime("%Y-%m-%d")
+
     if view == "📋 Xero Weekly Payroll Pivot":
-        current_tue = get_tuesday_week_ending(datetime.date.today())
         recent_11_weeks = [(current_tue - datetime.timedelta(days=7 * i)).strftime("%Y-%m-%d") for i in range(11)]
 
         c_wk, c_z = st.columns([2, 2])
@@ -199,12 +245,29 @@ def render_reports_tab(conn):
             xero_piv = build_xero_pivot_with_subtotals(fdf, hide_zero_cols=hide_zeros)
             st.markdown(render_compact_xero_html(xero_piv), unsafe_allow_html=True)
             st.write("")
-            st.download_button(
-                "⬇️ Download Xero Pivot CSV",
-                data=xero_piv.to_csv(index=False).encode("utf-8"),
-                file_name=f"xero_payroll_{sel_week}.csv",
-                mime="text/csv"
-            )
+
+            payrun_df = build_xero_payrun_export(fdf, sel_week)
+            dl1, dl2, _ = st.columns([1.8, 1.8, 2.4])
+            with dl1:
+                st.download_button(
+                    "⬇️ Download Pre-Payroll Audit Trail CSV",
+                    data=payrun_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"pre_payroll_audit_trail_{sel_week}.csv",
+                    mime="text/csv",
+                    type="primary",
+                    use_container_width=True
+                )
+            with dl2:
+                st.download_button(
+                    "⬇️ Download Detailed Daily Breakdown CSV",
+                    data=xero_piv.to_csv(index=False).encode("utf-8"),
+                    file_name=f"daily_breakdown_{sel_week}.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
+
+            render_xero_api_panel(conn, payrun_df, sel_week)
+
             st.divider()
             st.markdown("**Quick Fix: Delete a Specific Day for an Employee**")
             d_col1, d_col2, d_col3 = st.columns([3, 2, 2])
@@ -238,7 +301,6 @@ def render_reports_tab(conn):
 
         piv = cdf.groupby(group_by, as_index=False)[XERO_COLS].sum().round(2).sort_values(metric, ascending=False)
         st.bar_chart(piv.set_index(group_by)[metric])
-
         st.dataframe(piv, use_container_width=True, hide_index=True)
 
     emp_df = pd.read_sql_query("SELECT * FROM employees ORDER BY name", conn)

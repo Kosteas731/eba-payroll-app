@@ -5,6 +5,8 @@ import streamlit as st
 
 def render_gantt_tab(conn, proj_df):
     st.subheader("📅 Project & Crew Gantt Timeline — Portfolio Schedule & Resource Overlap")
+    # Re-read projects fresh from SQLite so newly saved start_date / end_date appear immediately
+    proj_df = pd.read_sql_query("SELECT * FROM projects ORDER BY project_name", conn)
     if proj_df.empty:
         st.warning("Create a Project in the Projects tab first.")
         return
@@ -33,7 +35,6 @@ def render_gantt_tab(conn, proj_df):
         GROUP BY d.employee_name
         ORDER BY d.project, d.employee_name
     """, conn)
-
 
     q_df = pd.read_sql_query("""
         SELECT project_name AS Project, mapped_seg AS Segment,
@@ -77,7 +78,6 @@ def render_gantt_tab(conn, proj_df):
             cur_names = latest_crew_df[latest_crew_df["Project"] == pname]["Employee"].tolist()
             crew_list_str = ", ".join(cur_names) if cur_names else "None currently assigned"
 
-
             q_tot = float(p_q["Quoted_Hrs"].sum()) if not p_q.empty else 0.0
             a_tot = float(p_act["Actual_Hrs"].sum()) if not p_act.empty else 0.0
             crew_max = int(p_act["Crew_Count"].max()) if not p_act.empty else 4
@@ -90,13 +90,27 @@ def render_gantt_tab(conn, proj_df):
             else:
                 pct_done = 0.0
 
-            start_dt = pd.to_datetime(p_act["First_Date"].min()).date() if not p_act.empty else today
-            last_dt = pd.to_datetime(p_act["Last_Date"].max()).date() if not p_act.empty else today
+            p_meta = proj_df[proj_df["project_name"] == pname].iloc[0]
+            saved_start = p_meta.get("start_date") if "start_date" in p_meta.index else ""
+            saved_end = p_meta.get("end_date") if "end_date" in p_meta.index else ""
 
+            if saved_start and str(saved_start).strip():
+                start_dt = pd.to_datetime(saved_start).date()
+            else:
+                start_dt = pd.to_datetime(p_act["First_Date"].min()).date() if not p_act.empty else today
+
+            last_dt = pd.to_datetime(p_act["Last_Date"].max()).date() if not p_act.empty else start_dt
             proj_finish_hrs = (a_tot / (pct_done / 100.0)) if pct_done > 0 else q_tot
             rem_hrs = max(0.0, proj_finish_hrs - a_tot)
             rem_days = int(round((rem_hrs / max(weekly_cap, 40)) * 7))
-            end_dt = max(last_dt, today + datetime.timedelta(days=rem_days)) if pct_done < 100 else last_dt
+            burn_end = max(last_dt, today + datetime.timedelta(days=rem_days)) if pct_done < 100 else last_dt
+
+            if saved_end and str(saved_end).strip():
+                planned_end = pd.to_datetime(saved_end).date()
+                end_dt = planned_end if a_tot == 0 else max(planned_end, burn_end)
+            else:
+                end_dt = burn_end
+
             if end_dt <= start_dt:
                 end_dt = start_dt + datetime.timedelta(days=7)
 
@@ -119,7 +133,6 @@ def render_gantt_tab(conn, proj_df):
                 "Crew_Names": crew_list_str,
                 "Label": f"{pct_done:.0f}% ({crew_max} crew)"
             })
-
         if add_sim and sim_name.strip():
             sim_end = sim_start + datetime.timedelta(weeks=sim_weeks)
             rows.append({
@@ -155,7 +168,6 @@ def render_gantt_tab(conn, proj_df):
                 alt.Tooltip("Crew_Names:N", title="Current Crew On Site")
             ]
         )
-
 
         bars = base.mark_bar(height=26, cornerRadius=4).encode(
             x=alt.X("Start:T", title="Timeline", axis=alt.Axis(format="%d %b")),
@@ -215,8 +227,14 @@ def render_gantt_tab(conn, proj_df):
             st.info("No segments or hours found for this project yet.")
             return
 
-        valid_starts = p_act["First_Date"][p_act["First_Date"].notna()]
-        proj_start = pd.to_datetime(valid_starts.min()).date() if not valid_starts.empty else today
+        p_meta = proj_df[proj_df["project_name"] == sel_proj].iloc[0]
+        saved_start = p_meta.get("start_date") if "start_date" in p_meta.index else ""
+        if saved_start and str(saved_start).strip():
+            proj_start = pd.to_datetime(saved_start).date()
+        else:
+            valid_starts = p_act["First_Date"][p_act["First_Date"].notna()]
+            proj_start = pd.to_datetime(valid_starts.min()).date() if not valid_starts.empty else today
+
         seg_rows = []
         cursor_dt = proj_start
 

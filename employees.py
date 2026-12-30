@@ -1,8 +1,5 @@
 from calendar_engine import get_scheduled_day_override, render_calendar_manager
 from site_checkin import check_role_access, get_pending_checkin_count, render_approvals_tab, render_mobile_checkin_tab
-
-
-
 import datetime
 import pandas as pd
 import streamlit as st
@@ -19,7 +16,6 @@ from claims_tab import render_claims_tab
 from director_tab import render_director_tab
 from gantt_tab import render_gantt_tab
 
-
 st.set_page_config(page_title="Payroll & Site Manager", layout="wide")
 st.title("Payroll & Site Manager")
 conn = init_db()
@@ -31,7 +27,8 @@ cls_df = pd.read_sql_query("SELECT * FROM classifications", conn)
 class_ratios = dict(zip(cls_df["classification"], cls_df["ratio"]))
 
 vars_df = pd.read_sql_query("SELECT project_name, var_code FROM project_variations ORDER BY id", conn)
-projects_lookup = {}
+claim_segs_df = pd.read_sql_query("SELECT DISTINCT project_name, mapped_seg FROM claim_items WHERE mapped_seg IS NOT NULL AND mapped_seg != '' ORDER BY mapped_seg", conn)
+
 def safe_float(val, default):
     try:
         return float(val) if val is not None and str(val).strip() != "" else default
@@ -40,18 +37,19 @@ def safe_float(val, default):
 
 projects_lookup = {}
 for _, r in proj_df.iterrows():
+    pname = r["project_name"]
     segs = [r[f"seg{i}"] for i in range(1, 9) if f"seg{i}" in r and r[f"seg{i}"]]
-    p_vars = vars_df[vars_df["project_name"] == r["project_name"]]["var_code"].tolist()
-    projects_lookup[r["project_name"]] = {
+    p_vars = vars_df[vars_df["project_name"] == pname]["var_code"].tolist()
+    c_segs = claim_segs_df[claim_segs_df["project_name"] == pname]["mapped_seg"].tolist()
+    # Combine manual segments, registered variations, and uploaded quote/claim segments without duplicates
+    merged_segs = list(dict.fromkeys(segs + p_vars + c_segs))
+    projects_lookup[pname] = {
         "site_rate": safe_float(r.get("site_rate"), 0.0),
         "travel_rate": safe_float(r.get("travel_rate"), 35.0),
         "meal_rate": safe_float(r.get("meal_rate"), 25.0),
         "meal_trigger_hrs": safe_float(r.get("meal_trigger_hrs"), 9.5),
-        "segments": segs + p_vars
+        "segments": merged_segs
     }
-
-pending_cnt = get_pending_checkin_count(conn)
-app_tab_label = f"✅ Approvals ({pending_cnt})" if pending_cnt > 0 else "✅ Approvals"
 
 role, locked_user = check_role_access(conn, emp_df)
 if role == "crew":
@@ -62,7 +60,6 @@ tab_chk, tab_app, tab_ts, tab_piv, tab_dir, tab_gnt, tab_clm, tab_emp, tab_proj,
     "📱 Site Check-In", "✅ Approvals", "Daily Timesheet", "Pivot Reports", "Director Dashboard", "Project Gantt", "Quotes & Claims", "Employees", "Projects", "Allowance Rates"
 ])
 
-
 with tab_gnt:
     render_gantt_tab(conn, proj_df)
 
@@ -71,7 +68,6 @@ with tab_chk:
 
 with tab_app:
     render_approvals_tab(conn, emp_df, projects_lookup, rates_row, class_ratios)
-
 
 with tab_ts:
     if st.session_state.pop("clear_ts", False):
@@ -82,10 +78,7 @@ with tab_ts:
             st.session_state[f"proj_block_{b}"] = "None"
 
     if "ts_saved_msg" in st.session_state:
-
-
         st.success(st.session_state.pop("ts_saved_msg"))
-    
 
     if emp_df.empty or proj_df.empty:
         st.warning("Add at least one Employee and one Project first!")
@@ -144,11 +137,9 @@ with tab_ts:
                     with c_floor:
                         floor_val = st.selectbox("Floor Height", FLOOR_OPTIONS, key=f"floor_{line_num}", disabled=(proj_choice == "None" or is_factory))
 
-
                     if proj_choice != "None" and hrs_val > 0:
                         running_total_hrs += hrs_val
                         active_lines.append({"project": proj_choice, "department": dept_val, "hours": hrs_val, "is_site": site_val, "floor": floor_val})
-
         st.metric("Total Hours Entered", f"{round(running_total_hrs, 2)} hrs")
         emp_record = emp_df[emp_df["name"] == selected_emp].iloc[0].to_dict()
         preview_rows = calculate_timesheet_lines(emp_record, st.session_state.work_date, active_lines, projects_lookup, rates_row, class_ratios) if active_lines else []
@@ -189,7 +180,6 @@ with tab_ts:
                         dates_to_run.append(cur_dt)
                     cur_dt += datetime.timedelta(days=1)
 
-                # Check if user manually edited the preview table
                 orig_df = pd.DataFrame(preview_rows)
                 is_manual_override = not edited_preview_df.equals(orig_df)
 
@@ -230,7 +220,6 @@ with tab_ts:
                             lines_for_day = active_lines
                             day_tag = f"{run_dt.strftime('%a %d/%m')} [Work]"
 
-
                         day_rows = calculate_timesheet_lines(
                             emp_record, run_dt, lines_for_day, projects_lookup, rates_row, class_ratios
                         )
@@ -250,7 +239,6 @@ with tab_ts:
                 st.session_state["ts_saved_msg"] = msg
                 st.rerun()
 
-
         with b2:
             st.write("")
             st.write("")
@@ -267,8 +255,6 @@ with tab_ts:
                 st.info(f"Deleted {cur.rowcount} entry(s).")
                 st.rerun()
 
-       
-
         st.divider()
         st.subheader("Recent Data_Sheet Records (Last 20)")
         ds_df = pd.read_sql_query("SELECT * FROM data_sheet ORDER BY id DESC LIMIT 20", conn)
@@ -278,8 +264,6 @@ with tab_piv:
     render_reports_tab(conn)
 with tab_dir:
     render_director_tab(conn, proj_df)
-
-
 with tab_clm:
     render_claims_tab(conn, proj_df)
 with tab_rates:
@@ -307,5 +291,5 @@ with tab_emp:
         st.success("Updated employee Site Check-In PINs!")
         st.rerun()
 
-
 render_admin_tabs(conn, tab_emp, tab_proj, tab_rates, emp_df, proj_df, rates_row)
+
