@@ -164,10 +164,14 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
 
     pi_resp = xero_api_request(conn, "PayItems")
     pay_items = pi_resp.get("PayItems", {})
-    rate_by_name = {
-        er["Name"].strip().lower(): er["EarningsRateID"]
-        for er in pay_items.get("EarningsRates", [])
-    }
+    rate_info_by_name = {}
+    for er in pay_items.get("EarningsRates", []):
+        rate_info_by_name[er["Name"].strip().lower()] = {
+            "id": er["EarningsRateID"],
+            "rate_type": er.get("RateType", ""),
+            "default_rate": float(er.get("RatePerUnit") or 0.0)
+        }
+
     leave_by_name = {
         lt["Name"].strip().lower(): lt["LeaveTypeID"]
         for lt in pay_items.get("LeaveTypes", [])
@@ -208,8 +212,8 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
         slip_resp = xero_api_request(conn, f"Payslip/{slip_id}")
         slip_obj = slip_resp.get("Payslip", {})
         existing_earnings = slip_obj.get("EarningsLines", [])
-        rate_per_unit_lookup = {
-            el["EarningsRateID"]: el.get("RatePerUnit", 0.0)
+        emp_template_rate = {
+            el["EarningsRateID"]: float(el.get("RatePerUnit") or 0.0)
             for el in existing_earnings
         }
 
@@ -244,14 +248,16 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
                     skipped_msgs.append(f"{emp_name}: '{item_lbl}' missing in Xero Leave Types")
                 continue
 
-            er_id = rate_by_name.get(key_l)
-            if er_id:
+            r_info = rate_info_by_name.get(key_l)
+            if r_info:
+                er_id = r_info["id"]
                 line_payload = {
                     "EarningsRateID": er_id,
                     "NumberOfUnits": units
                 }
-                if er_id in rate_per_unit_lookup and rate_per_unit_lookup[er_id] > 0:
-                    line_payload["RatePerUnit"] = rate_per_unit_lookup[er_id]
+                if r_info["rate_type"] != "MULTIPLE":
+                    unit_rate = emp_template_rate.get(er_id) or r_info["default_rate"] or 1.0
+                    line_payload["RatePerUnit"] = unit_rate
                 new_earnings_lines.append(line_payload)
             else:
                 skipped_msgs.append(f"{emp_name}: '{item_lbl}' missing in Xero Pay Items")
@@ -273,62 +279,3 @@ def push_week_to_xero_draft_payrun(conn, payrun_df: pd.DataFrame, week_ending: s
     if skipped_msgs:
         summary += " | Notes: " + "; ".join(skipped_msgs)
     return summary
-
-def render_xero_api_panel(conn, payrun_df: pd.DataFrame, sel_week: str):
-    """Renders the 1-Click Xero OAuth2 Connect & Draft Pay Run Push panel inside Reports."""
-    st.divider()
-    st.subheader("🔌 Xero AU Payroll Direct API Sync (Free 1-Click Push)")
-    cfg = get_xero_config(conn)
-
-    qp = st.query_params
-    if "code" in qp and cfg["client_id"] and cfg["client_secret"]:
-        auth_code = qp["code"]
-        st.query_params.clear()
-        try:
-            org_name = exchange_code_for_tokens(conn, auth_code, cfg)
-            st.success(f"Connected to Xero Organisation: **{org_name}**!")
-            st.rerun()
-        except Exception as ex:
-            st.error(f"Xero OAuth connection failed: {ex}")
-
-    with st.expander("⚙️ Xero Developer App Credentials (Client ID & Secret)", expanded=(not bool(cfg["client_id"]))):
-        c1, c2, c3 = st.columns([2, 2, 1.6])
-        in_cid = c1.text_input("Xero Client ID", value=cfg["client_id"], key="xero_cid_in")
-        in_sec = c2.text_input("Xero Client Secret", value=cfg["client_secret"], type="password", key="xero_sec_in")
-        _LIVE_URI = "https://" + "wage-buddy-eba." + ".".join(["streamlit", "app"]) + "/"
-        in_red = c3.selectbox(
-            "Active Redirect URI",
-            ["http://localhost:8501/", _LIVE_URI],
-            index=0 if cfg["redirect_uri"] == "http://localhost:8501/" else 1,
-            key="xero_red_in"
-        )
-        if st.button("💾 Save Xero App Credentials", key="save_xero_creds"):
-            save_xero_config(conn, client_id=in_cid.strip(), client_secret=in_sec.strip(), redirect_uri=in_red)
-            st.success("Saved Xero API credentials locally!")
-            st.rerun()
-
-    if cfg["client_id"] and cfg["client_secret"]:
-        auth_params = urllib.parse.urlencode({
-            "response_type": "code",
-            "client_id": cfg["client_id"],
-            "redirect_uri": cfg["redirect_uri"],
-            "scope": XERO_SCOPES,
-            "state": "wage_buddy_xero"
-        })
-        connect_url = f"{XERO_AUTH_URL}?{auth_params}"
-
-        b1, b2 = st.columns([1.6, 2.4])
-        with b1:
-            st.link_button("🔗 Connect / Re-Link Xero Org", connect_url, use_container_width=True)
-        with b2:
-            if cfg["tenant_id"]:
-                st.success(f"Linked Org: **{cfg['tenant_name']}** — Ready to push!")
-                if st.button("🚀 Push Week Directly to Xero Draft Pay Run", type="primary", use_container_width=True, key="push_xero_btn"):
-                    with st.spinner("Pushing hours, overtime, leave, RDOs & EBA allowances to Xero AU Payroll..."):
-                        try:
-                            res_msg = push_week_to_xero_draft_payrun(conn, payrun_df, sel_week)
-                            st.success(res_msg)
-                        except Exception as ex:
-                            st.error(str(ex))
-            else:
-                st.info("Click **Connect / Re-Link Xero Org** on the left to authorise your Xero Demo Company.")
